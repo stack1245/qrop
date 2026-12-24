@@ -231,17 +231,19 @@ pub fn spawn_zip_stream(root: PathBuf) -> (ReaderStream<DuplexStream>, Arc<Atomi
     let finished_flag = Arc::clone(&finished_ok);
 
     tokio::task::spawn_blocking(move || {
-        if let Err(err) = write_zip_stream(&root, writer) {
+        if let Err(err) = write_zip_stream(&root, writer, &finished_flag) {
             eprintln!("zip 스트리밍 오류 '{}': {err}", root.display());
-            return;
         }
-        finished_flag.store(true, Ordering::Release);
     });
 
     (ReaderStream::new(reader), finished_ok)
 }
 
-fn write_zip_stream(root: &Path, writer: DuplexStream) -> Result<(), String> {
+fn write_zip_stream(
+    root: &Path,
+    writer: DuplexStream,
+    finished_ok: &AtomicBool,
+) -> Result<(), String> {
     let entries = collect_directory_entries(root)?;
     let mut bridge = SyncIoBridge::new(writer);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -273,6 +275,9 @@ fn write_zip_stream(root: &Path, writer: DuplexStream) -> Result<(), String> {
     bridge
         .flush()
         .map_err(|err| format!("zip 스트림 플러시 실패: {err}"))?;
+    // DuplexStream 드롭(EOF 전송) 전에 완료 플래그를 기록해 리더 레이스 컨디션을 방지합니다.
+    finished_ok.store(true, Ordering::Release);
+    drop(bridge);
     Ok(())
 }
 
