@@ -215,6 +215,7 @@ impl Drop for CloudflaredTunnel {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
+            let _ = child.try_wait();
         }
         if let Some(handle) = self.drain_handle.take() {
             handle.abort();
@@ -270,7 +271,7 @@ mod tests {
                 "sh",
                 [
                     "-c",
-                    "echo 'INF |  https://mock-qrop-tunnel.trycloudflare.com  |' >&2; sleep 30",
+                    "echo 'INF |  https://mock-qrop-tunnel.trycloudflare.com  |' >&2; exec sleep 30",
                 ],
                 Duration::from_secs(10),
             )
@@ -305,7 +306,7 @@ mod tests {
                 "sh",
                 [
                     "-c",
-                    "echo 'INF |  https://mock-qrop-drop.trycloudflare.com  |' >&2; sleep 30",
+                    "echo 'INF |  https://mock-qrop-drop.trycloudflare.com  |' >&2; exec sleep 30",
                 ],
                 Duration::from_secs(10),
             )
@@ -324,6 +325,17 @@ mod tests {
                 .unwrap();
             let text = String::from_utf8_lossy(&output.stdout);
             text.contains(&pid.to_string())
+        } else if cfg!(target_os = "linux") {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    // 좀비(Z) 상태는 커널에서 이미 종료된 프로세스입니다.
+                    stat.rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.chars().next())
+                        .map(|state| state != 'Z' && state != 'X')
+                        .unwrap_or(true)
+                }
+                Err(_) => false,
+            }
         } else {
             std::process::Command::new("kill")
                 .args(["-0", &pid.to_string()])

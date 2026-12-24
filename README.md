@@ -23,7 +23,21 @@
 
 ## 빌드 및 설치
 
+### GitHub Releases (사전 빌드 바이너리)
+
+OS/아키텍처에 맞는 아카이브를 [GitHub Releases](https://github.com/stack1245/qrop/releases)에서 내려받아 `PATH`에 배치하세요.
+
+- Linux (x86_64): `qrop-x86_64-unknown-linux-gnu.tar.gz`
+- macOS (Apple Silicon): `qrop-aarch64-apple-darwin.tar.gz`
+- macOS (Intel): `qrop-x86_64-apple-darwin.tar.gz`
+- Windows (x86_64): `qrop-x86_64-pc-windows-msvc.zip`
+
+### Cargo 설치 / 로컬 빌드
+
 ```shell
+cargo install --git https://github.com/stack1245/qrop
+
+# 또는 로컬 소스에서 빌드
 cargo build --release
 cargo install --path .
 ```

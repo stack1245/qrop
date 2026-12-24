@@ -3,6 +3,7 @@ name = "qrop"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/stack1245/qrop"
 description = "Serverless temporary file sharing CLI with QR code"
 
 [dependencies]
