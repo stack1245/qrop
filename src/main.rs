@@ -69,6 +69,8 @@ async fn run() -> Result<(), String> {
         target.clone(),
         token.clone(),
         pin.clone(),
+        cli.ui,
+        cli.ttl,
         cli.no_qr,
         cli.downloads,
         shutdown_tx.clone(),

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::rejection::FormRejection;
-use axum::extract::{DefaultBodyLimit, Form, Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Form, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use tokio_util::io::ReaderStream;
 
 use crate::archive::{self, ShareKind, ShareTarget};
-use crate::ui::TransferProgress;
+use crate::ui::{self, TransferProgress};
 
 const PIN_MAX_FAILURES: u32 = 5;
 const PIN_LOCKOUT_DURATION: Duration = Duration::from_secs(10);
@@ -41,6 +41,11 @@ pub enum ShutdownReason {
 #[derive(Debug, Deserialize)]
 struct PinForm {
     pin: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DownloadQuery {
+    download: Option<String>,
 }
 
 struct PinGuard {
@@ -98,6 +103,8 @@ pub struct AppState {
     pub token: String,
     pub pin: Option<String>,
     pin_guard: Mutex<PinGuard>,
+    pub ui_enabled: bool,
+    pub expires_at: Instant,
     pub no_qr: bool,
     pub max_downloads: usize,
     completed_downloads: AtomicUsize,
@@ -105,10 +112,13 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         target: ShareTarget,
         token: String,
         pin: Option<String>,
+        ui_enabled: bool,
+        ttl: Duration,
         no_qr: bool,
         max_downloads: usize,
         shutdown_tx: watch::Sender<Option<ShutdownReason>>,
@@ -117,6 +127,8 @@ impl AppState {
             target,
             token,
             pin,
+            ui_enabled,
+            ttl,
             no_qr,
             max_downloads,
             shutdown_tx,
@@ -130,6 +142,8 @@ impl AppState {
         target: ShareTarget,
         token: String,
         pin: Option<String>,
+        ui_enabled: bool,
+        ttl: Duration,
         no_qr: bool,
         max_downloads: usize,
         shutdown_tx: watch::Sender<Option<ShutdownReason>>,
@@ -143,6 +157,8 @@ impl AppState {
             token,
             pin,
             pin_guard: Mutex::new(PinGuard::new(max_failures, lockout_duration)),
+            ui_enabled,
+            expires_at: Instant::now() + ttl,
             no_qr,
             max_downloads,
             completed_downloads: AtomicUsize::new(0),
@@ -156,6 +172,14 @@ impl AppState {
 
     pub fn completed_count(&self) -> usize {
         self.completed_downloads.load(Ordering::Acquire)
+    }
+
+    pub fn remaining_downloads(&self) -> usize {
+        self.max_downloads.saturating_sub(self.completed_count())
+    }
+
+    pub fn remaining_ttl(&self) -> Duration {
+        self.expires_at.saturating_duration_since(Instant::now())
     }
 
     pub fn record_completed_download(&self) -> usize {
@@ -521,8 +545,26 @@ fn escape_html(input: &str) -> String {
     out
 }
 
-fn render_pin_page(download_name: &str, error_message: Option<&str>, locked: bool) -> String {
-    let safe_name = escape_html(download_name);
+fn format_ui_target_detail(target: &ShareTarget) -> String {
+    match target.kind {
+        ShareKind::SingleFile { size } => format!("크기: {}", ui::format_bytes(size)),
+        ShareKind::Directory {
+            file_count,
+            total_uncompressed_bytes,
+        } => format!(
+            "폴더 · {file_count}개 파일 (약 {}, 실시간 ZIP)",
+            ui::format_bytes(total_uncompressed_bytes)
+        ),
+    }
+}
+
+fn render_shared_page(
+    state: &AppState,
+    show_pin_form: bool,
+    error_message: Option<&str>,
+    locked: bool,
+) -> String {
+    let safe_name = escape_html(&state.target.download_name);
     let error_html = match error_message {
         Some(msg) => format!(
             "<p class=\"error\" role=\"alert\">{}</p>",
@@ -530,15 +572,47 @@ fn render_pin_page(download_name: &str, error_message: Option<&str>, locked: boo
         ),
         None => String::new(),
     };
-    let form_html = if locked {
-        "<p class=\"hint\">잠시 후 다시 시도해 주세요.</p>".to_string()
+
+    let meta_html = if state.ui_enabled {
+        let detail = escape_html(&format_ui_target_detail(&state.target));
+        let rem_secs = state.remaining_ttl().as_secs();
+        let ttl_text = if rem_secs == 0 {
+            "곧 만료".to_string()
+        } else {
+            format!("약 {}", ui::format_duration(Duration::from_secs(rem_secs)))
+        };
+        let remaining_dl = state.remaining_downloads();
+        let max_dl = state.max_downloads;
+        format!(
+            "<dl class=\"meta\">\
+               <div><dt>항목</dt><dd>{detail}</dd></div>\
+               <div><dt>남은 횟수</dt><dd>{remaining_dl} / {max_dl}회 남음</dd></div>\
+               <div><dt>만료까지</dt><dd>{ttl_text}</dd></div>\
+             </dl>"
+        )
     } else {
-        "<form method=\"post\">\
-           <label for=\"pin\">PIN 코드</label>\
-           <input id=\"pin\" name=\"pin\" type=\"password\" inputmode=\"text\" autocomplete=\"one-time-code\" minlength=\"4\" maxlength=\"8\" autofocus required>\
-           <button type=\"submit\">다운로드</button>\
-         </form>"
-            .to_string()
+        String::new()
+    };
+
+    let action_html = if show_pin_form {
+        if locked {
+            "<p class=\"hint\">잠시 후 다시 시도해 주세요.</p>".to_string()
+        } else {
+            "<form method=\"post\">\
+               <label for=\"pin\">PIN 코드</label>\
+               <input id=\"pin\" name=\"pin\" type=\"password\" inputmode=\"text\" autocomplete=\"one-time-code\" minlength=\"4\" maxlength=\"8\" autofocus required>\
+               <button type=\"submit\">확인 및 다운로드</button>\
+             </form>"
+                .to_string()
+        }
+    } else {
+        "<a class=\"btn\" href=\"?download=1\">다운로드</a>".to_string()
+    };
+
+    let title = if show_pin_form && !state.ui_enabled {
+        "qrop PIN 확인"
+    } else {
+        "qrop 파일 공유"
     };
 
     format!(
@@ -547,27 +621,32 @@ fn render_pin_page(download_name: &str, error_message: Option<&str>, locked: boo
          <head>\
            <meta charset=\"utf-8\">\
            <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-           <title>qrop - PIN 확인</title>\
+           <title>{title}</title>\
            <style>\
              *{{box-sizing:border-box}}\
              body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background:#f4f4f5;color:#18181b;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}}\
-             main{{width:100%;max-width:360px;background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:24px;box-shadow:0 4px 16px rgba(0,0,0,.06)}}\
+             main{{width:100%;max-width:380px;background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:24px;box-shadow:0 4px 16px rgba(0,0,0,.06)}}\
              h1{{margin:0 0 8px;font-size:20px}}\
-             .file{{margin:0 0 18px;font-size:14px;color:#52525b;word-break:break-all}}\
+             .file{{margin:0 0 16px;font-size:15px;font-weight:600;color:#18181b;word-break:break-all}}\
+             .meta{{margin:0 0 18px;padding:12px;background:#f4f4f5;border-radius:8px;display:grid;gap:8px}}\
+             .meta div{{display:flex;justify-content:space-between;gap:12px;font-size:13px}}\
+             .meta dt{{color:#52525b}}\
+             .meta dd{{margin:0;font-weight:600;color:#18181b;text-align:right}}\
              label{{display:block;margin-bottom:6px;font-size:13px;font-weight:600}}\
              input{{width:100%;padding:12px;font-size:18px;letter-spacing:.15em;border:1px solid #d4d4d8;border-radius:8px;margin-bottom:14px}}\
              input:focus{{outline:2px solid #18181b;border-color:#18181b}}\
-             button{{width:100%;padding:12px;font-size:15px;font-weight:600;border:0;border-radius:8px;background:#18181b;color:#fff;cursor:pointer}}\
+             button,.btn{{display:block;width:100%;padding:12px;text-align:center;text-decoration:none;font-size:15px;font-weight:600;border:0;border-radius:8px;background:#18181b;color:#fff;cursor:pointer}}\
              .error{{margin:0 0 14px;padding:10px 12px;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:13px}}\
              .hint{{margin:0;font-size:14px;color:#52525b}}\
            </style>\
          </head>\
          <body>\
            <main>\
-             <h1>qrop PIN 확인</h1>\
+             <h1>{title}</h1>\
              <p class=\"file\">{safe_name}</p>\
+             {meta_html}\
              {error_html}\
-             {form_html}\
+             {action_html}\
            </main>\
          </body>\
          </html>"
@@ -585,7 +664,7 @@ async fn handle_head(
         return StatusCode::GONE.into_response();
     }
 
-    if state.pin.is_some() {
+    if state.pin.is_some() || state.ui_enabled {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::CONTENT_TYPE,
@@ -607,6 +686,7 @@ async fn handle_head(
 async fn handle_get(
     State(state): State<Arc<AppState>>,
     AxumPath(token): AxumPath<String>,
+    Query(query): Query<DownloadQuery>,
     req_headers: HeaderMap,
 ) -> Response {
     if !constant_time_eq(token.as_bytes(), state.token.as_bytes()) {
@@ -627,6 +707,7 @@ async fn handle_get(
             .into_response();
     }
 
+    // --pin이 활성화된 경우 ?download=1이어도 GET으로는 절대 파일을 내려주지 않습니다.
     if state.pin.is_some() {
         let locked = {
             let mut guard = state
@@ -641,13 +722,21 @@ async fn handle_get(
             );
             return html_response(
                 StatusCode::TOO_MANY_REQUESTS,
-                render_pin_page(&state.target.download_name, Some(&msg), true),
+                render_shared_page(&state, true, Some(&msg), true),
                 Some(retry_after),
             );
         }
         return html_response(
             StatusCode::OK,
-            render_pin_page(&state.target.download_name, None, false),
+            render_shared_page(&state, true, None, false),
+            None,
+        );
+    }
+
+    if state.ui_enabled && query.download.as_deref() != Some("1") {
+        return html_response(
+            StatusCode::OK,
+            render_shared_page(&state, false, None, false),
             None,
         );
     }
@@ -688,8 +777,9 @@ async fn handle_post(
         Err(_) => {
             return html_response(
                 StatusCode::BAD_REQUEST,
-                render_pin_page(
-                    &state.target.download_name,
+                render_shared_page(
+                    &state,
+                    true,
                     Some("잘못된 요청 형식입니다. PIN 코드를 다시 입력해 주세요."),
                     false,
                 ),
@@ -710,7 +800,7 @@ async fn handle_post(
             );
             return html_response(
                 StatusCode::TOO_MANY_REQUESTS,
-                render_pin_page(&state.target.download_name, Some(&msg), true),
+                render_shared_page(&state, true, Some(&msg), true),
                 Some(retry_after),
             );
         }
@@ -722,14 +812,15 @@ async fn handle_post(
                 );
                 return html_response(
                     StatusCode::TOO_MANY_REQUESTS,
-                    render_pin_page(&state.target.download_name, Some(&msg), true),
+                    render_shared_page(&state, true, Some(&msg), true),
                     Some(retry_after),
                 );
             }
             return html_response(
                 StatusCode::UNAUTHORIZED,
-                render_pin_page(
-                    &state.target.download_name,
+                render_shared_page(
+                    &state,
+                    true,
                     Some("PIN이 일치하지 않습니다. 다시 확인해 주세요."),
                     false,
                 ),
@@ -880,6 +971,22 @@ mod tests {
         Arc<AppState>,
         watch::Receiver<Option<ShutdownReason>>,
     ) {
+        setup_app_full(file_name, content, max_downloads, pin, false, lockout)
+    }
+
+    fn setup_app_full(
+        file_name: &str,
+        content: &[u8],
+        max_downloads: usize,
+        pin: Option<String>,
+        ui_enabled: bool,
+        lockout: Duration,
+    ) -> (
+        tempfile::TempDir,
+        Router,
+        Arc<AppState>,
+        watch::Receiver<Option<ShutdownReason>>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(file_name);
         let mut f = std::fs::File::create(&path).unwrap();
@@ -892,6 +999,8 @@ mod tests {
             target,
             token,
             pin,
+            ui_enabled,
+            Duration::from_secs(300),
             true,
             max_downloads,
             tx,
@@ -1230,7 +1339,16 @@ mod tests {
         let target = archive::inspect_share_target(&share_dir).unwrap();
         let (tx, rx) = watch::channel(None);
         let token = generate_token().unwrap();
-        let state = Arc::new(AppState::new(target, token.clone(), None, true, 1, tx));
+        let state = Arc::new(AppState::new(
+            target,
+            token.clone(),
+            None,
+            false,
+            Duration::from_secs(300),
+            true,
+            1,
+            tx,
+        ));
         let app = build_router(Arc::clone(&state));
 
         let req = Request::builder()
@@ -1255,6 +1373,176 @@ mod tests {
             .unwrap();
         assert_eq!(text, "hello zip");
 
+        assert_eq!(state.completed_count(), 1);
+        assert_eq!(*rx.borrow(), Some(ShutdownReason::DownloadsComplete));
+    }
+
+    #[tokio::test]
+    async fn ui_landing_page_does_not_consume_and_downloads_on_query() {
+        let payload = b"ui-download-payload";
+        let (_dir, app, state, rx) =
+            setup_app_full("랜딩 파일.txt", payload, 1, None, true, PIN_LOCKOUT_DURATION);
+
+        let head_req = Request::builder()
+            .method(Method::HEAD)
+            .uri(format!("/{}", state.token))
+            .body(Body::empty())
+            .unwrap();
+        let head_resp = app.clone().oneshot(head_req).await.unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(state.completed_count(), 0);
+
+        let get_req = Request::builder()
+            .uri(format!("/{}", state.token))
+            .body(Body::empty())
+            .unwrap();
+        let get_resp = app.clone().oneshot(get_req).await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            get_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("랜딩 파일.txt"));
+        assert!(html.contains("1 / 1회 남음"));
+        assert!(html.contains("href=\"?download=1\""));
+        assert_eq!(state.completed_count(), 0);
+        assert_eq!(*rx.borrow(), None);
+
+        let dl_req = Request::builder()
+            .uri(format!("/{}?download=1", state.token))
+            .body(Body::empty())
+            .unwrap();
+        let dl_resp = app.oneshot(dl_req).await.unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        let bytes = dl_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], payload);
+        assert_eq!(state.completed_count(), 1);
+        assert_eq!(*rx.borrow(), Some(ShutdownReason::DownloadsComplete));
+    }
+
+    #[tokio::test]
+    async fn ui_with_pin_blocks_download_query_until_pin_verified() {
+        let payload = b"ui-pin-protected";
+        let (_dir, app, state, rx) = setup_app_full(
+            "보안문서.txt",
+            payload,
+            2,
+            Some("1234".to_string()),
+            true,
+            PIN_LOCKOUT_DURATION,
+        );
+
+        for uri in [
+            format!("/{}", state.token),
+            format!("/{}?download=1", state.token),
+        ] {
+            let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            )
+            .unwrap();
+            assert!(html.contains("보안문서.txt"));
+            assert!(html.contains("2 / 2회 남음"));
+            assert!(html.contains("<form method=\"post\">"));
+            assert!(!html.contains("href=\"?download=1\""));
+            assert_eq!(state.completed_count(), 0);
+        }
+
+        let bad_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/{}", state.token))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("pin=9999"))
+            .unwrap();
+        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+        let bad_html = String::from_utf8(
+            bad_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(bad_html.contains("2 / 2회 남음"));
+        assert_eq!(state.completed_count(), 0);
+
+        let ok_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/{}", state.token))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("pin=1234"))
+            .unwrap();
+        let ok_resp = app.oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], payload);
+        assert_eq!(state.completed_count(), 1);
+        assert_eq!(*rx.borrow(), None);
+    }
+
+    #[tokio::test]
+    async fn ui_directory_landing_shows_file_count_and_streams_zip() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        let share_dir = root_tmp.path().join("모음");
+        std::fs::create_dir_all(&share_dir).unwrap();
+        std::fs::write(share_dir.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(share_dir.join("b.txt"), b"beta").unwrap();
+
+        let target = archive::inspect_share_target(&share_dir).unwrap();
+        let (tx, rx) = watch::channel(None);
+        let token = generate_token().unwrap();
+        let state = Arc::new(AppState::new(
+            target,
+            token.clone(),
+            None,
+            true,
+            Duration::from_secs(300),
+            true,
+            1,
+            tx,
+        ));
+        let app = build_router(Arc::clone(&state));
+
+        let get_req = Request::builder()
+            .uri(format!("/{token}"))
+            .body(Body::empty())
+            .unwrap();
+        let get_resp = app.clone().oneshot(get_req).await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            get_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("모음.zip"));
+        assert!(html.contains("2개 파일"));
+        assert_eq!(state.completed_count(), 0);
+
+        let dl_req = Request::builder()
+            .uri(format!("/{token}?download=1"))
+            .body(Body::empty())
+            .unwrap();
+        let dl_resp = app.oneshot(dl_req).await.unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        let zip_bytes = dl_resp.into_body().collect().await.unwrap().to_bytes();
+        let zip = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        assert_eq!(zip.len(), 2);
         assert_eq!(state.completed_count(), 1);
         assert_eq!(*rx.borrow(), Some(ShutdownReason::DownloadsComplete));
     }

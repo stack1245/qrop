@@ -14,7 +14,15 @@ pub enum ShareMode {
 #[command(
     name = "qrop",
     version,
-    about = "별도 서버 없이 임시 링크와 QR 코드로 파일·폴더를 공유하는 CLI"
+    about = "별도 서버 없이 임시 링크와 QR 코드로 파일·폴더를 공유하는 CLI",
+    after_help = "사용 예시:
+  qrop ./report.pdf                          외부 망(public) 기본 공유 (1회, 5분)
+  qrop ./report.pdf --private                같은 와이파이(LAN) 전용 공유
+  qrop ./project-assets                      폴더 실시간 ZIP 스트리밍 공유
+  qrop ./report.pdf --pin                    6자리 자동 PIN 인증 활성화
+  qrop ./report.pdf --ui --pin 1234          웹 랜딩 페이지 + PIN 인증
+  qrop ./report.pdf --downloads 3 --ttl 15m  다운로드 횟수·만료 시간 지정
+  qrop ./report.pdf --no-qr                  URL 한 줄만 stdout 출력 (파이핑용)"
 )]
 pub struct Cli {
     /// 공유할 파일 또는 폴더 경로 (폴더는 실시간 zip 스트리밍)
@@ -51,6 +59,10 @@ pub struct Cli {
     /// 접속 시 PIN 인증 활성화 (값 생략 시 6자리 숫자 자동 생성, 직접 지정 시 4~8자)
     #[arg(long, value_name = "CODE", value_parser = parse_pin_code)]
     pub pin: Option<Option<String>>,
+
+    /// 브라우저용 다운로드 랜딩 페이지 표시 (기본값은 즉시 다운로드)
+    #[arg(long)]
+    pub ui: bool,
 
     /// QR 코드 출력을 생략하고 stdout에 URL 한 줄만 출력
     #[arg(long)]
@@ -191,7 +203,19 @@ mod tests {
         assert_eq!(cli.ttl, Duration::from_secs(300));
         assert_eq!(cli.port, 0);
         assert!(cli.pin.is_none());
+        assert!(!cli.ui);
         assert!(!cli.no_qr);
+    }
+
+    #[test]
+    fn ui_flag_parsing() {
+        let ui_only = Cli::try_parse_from(["qrop", "report.pdf", "--ui"]).unwrap();
+        assert!(ui_only.ui);
+        assert!(ui_only.pin.is_none());
+
+        let ui_pin = Cli::try_parse_from(["qrop", "report.pdf", "--ui", "--pin", "1234"]).unwrap();
+        assert!(ui_pin.ui);
+        assert_eq!(ui_pin.pin, Some(Some("1234".to_string())));
     }
 
     #[test]
