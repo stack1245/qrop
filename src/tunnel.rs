@@ -59,21 +59,55 @@ impl fmt::Display for TunnelError {
 impl std::error::Error for TunnelError {}
 
 pub fn find_cloudflared() -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    let candidates: &[&str] = if cfg!(windows) {
+    let path_var = env::var_os("PATH");
+    let fallbacks = if cfg!(windows) {
+        windows_fallback_candidates(
+            env::var_os("ProgramFiles(x86)").as_deref(),
+            env::var_os("ProgramFiles").as_deref(),
+        )
+    } else {
+        Vec::new()
+    };
+    find_cloudflared_in(path_var.as_deref(), &fallbacks)
+}
+
+pub(crate) fn windows_fallback_candidates(
+    program_files_x86: Option<&OsStr>,
+    program_files: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for base in [program_files_x86, program_files].into_iter().flatten() {
+        if !base.is_empty() {
+            candidates.push(PathBuf::from(base).join("cloudflared").join("cloudflared.exe"));
+        }
+    }
+    candidates
+}
+
+fn find_cloudflared_in(path_var: Option<&OsStr>, fallback_candidates: &[PathBuf]) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
         &["cloudflared.exe", "cloudflared.cmd", "cloudflared.bat", "cloudflared"]
     } else {
         &["cloudflared"]
     };
 
-    for dir in env::split_paths(&path_var) {
-        for name in candidates {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+    if let Some(paths) = path_var {
+        for dir in env::split_paths(paths) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
+
+    for candidate in fallback_candidates {
+        if candidate.is_file() {
+            return Some(candidate.clone());
+        }
+    }
+
     None
 }
 
@@ -241,6 +275,62 @@ mod tests {
         assert_eq!(extract_trycloudflare_url("no url here"), None);
         assert_eq!(extract_trycloudflare_url("https://trycloudflare.com"), None);
         assert_eq!(extract_trycloudflare_url("https://example.com/test"), None);
+    }
+
+    #[test]
+    fn windows_fallback_candidates_respect_order() {
+        let candidates = windows_fallback_candidates(
+            Some(OsStr::new(r"C:\Program Files (x86)")),
+            Some(OsStr::new(r"C:\Program Files")),
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from(r"C:\Program Files (x86)").join("cloudflared").join("cloudflared.exe"),
+                PathBuf::from(r"C:\Program Files").join("cloudflared").join("cloudflared.exe"),
+            ]
+        );
+        assert!(windows_fallback_candidates(None, None).is_empty());
+        assert_eq!(
+            windows_fallback_candidates(Some(OsStr::new("")), Some(OsStr::new(r"C:\PF"))).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn find_cloudflared_prefers_path_then_fallbacks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path_dir = tmp.path().join("bin");
+        let fb_dir = tmp.path().join("fallback");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&fb_dir).unwrap();
+
+        let bin_name = if cfg!(windows) {
+            "cloudflared.exe"
+        } else {
+            "cloudflared"
+        };
+        let path_bin = path_dir.join(bin_name);
+        let fb_bin = fb_dir.join(bin_name);
+        std::fs::write(&fb_bin, b"fb").unwrap();
+
+        // PATH에 없을 때 fallback 사용
+        let empty_path = OsStr::new("");
+        assert_eq!(
+            find_cloudflared_in(Some(empty_path), std::slice::from_ref(&fb_bin)),
+            Some(fb_bin.clone())
+        );
+
+        // PATH에 있으면 PATH 우선
+        std::fs::write(&path_bin, b"path").unwrap();
+        let joined = env::join_paths([&path_dir]).unwrap();
+        assert_eq!(
+            find_cloudflared_in(Some(joined.as_os_str()), std::slice::from_ref(&fb_bin)),
+            Some(path_bin)
+        );
+
+        // 둘 다 없으면 None
+        assert_eq!(find_cloudflared_in(Some(empty_path), &[]), None);
     }
 
     #[test]

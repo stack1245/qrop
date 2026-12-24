@@ -1,10 +1,69 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
 
-use crate::archive::FileMeta;
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+
+use crate::archive::{ShareKind, ShareTarget};
 use crate::cli::ShareMode;
 use crate::qr;
 use crate::server::ShutdownReason;
+
+pub struct TransferProgress {
+    bar: ProgressBar,
+    finished: bool,
+}
+
+impl TransferProgress {
+    pub fn new(total_bytes: Option<u64>, no_qr: bool) -> Self {
+        let show_bar = !no_qr && io::stderr().is_terminal();
+        let bar = if !show_bar {
+            ProgressBar::hidden()
+        } else if let Some(total) = total_bytes {
+            let pb = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr());
+            let style = ProgressStyle::with_template(
+                "{spinner:.cyan} [{bar:30.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar())
+            .progress_chars("=> ");
+            pb.set_style(style);
+            pb.enable_steady_tick(Duration::from_millis(100));
+            pb
+        } else {
+            let pb = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr());
+            let style = ProgressStyle::with_template(
+                "{spinner:.cyan} {bytes} 전송 중 ({bytes_per_sec})",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_spinner());
+            pb.set_style(style);
+            pb.enable_steady_tick(Duration::from_millis(100));
+            pb
+        };
+
+        Self {
+            bar,
+            finished: false,
+        }
+    }
+
+    pub fn inc(&self, delta: u64) {
+        self.bar.inc(delta);
+    }
+
+    pub fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.bar.finish_and_clear();
+        }
+    }
+}
+
+impl Drop for TransferProgress {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.bar.finish_and_clear();
+        }
+    }
+}
 
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -49,19 +108,34 @@ pub fn format_duration(d: Duration) -> String {
     out
 }
 
+fn format_target_summary(target: &ShareTarget) -> String {
+    match target.kind {
+        ShareKind::SingleFile { size } => format!("{} ({})", target.download_name, format_bytes(size)),
+        ShareKind::Directory {
+            file_count,
+            total_uncompressed_bytes,
+        } => format!(
+            "{} (폴더 · {file_count}개 파일, 약 {}, 실시간 ZIP)",
+            target.download_name,
+            format_bytes(total_uncompressed_bytes)
+        ),
+    }
+}
+
 pub fn print_share_ready(
     url: &str,
-    file: &FileMeta,
+    target: &ShareTarget,
     mode: ShareMode,
     max_downloads: usize,
     ttl: Duration,
+    pin: Option<&str>,
     no_qr: bool,
 ) -> Result<(), String> {
     let mode_label = match mode {
         ShareMode::Public => "public (Cloudflare Quick Tunnel)",
         ShareMode::Private => "private (LAN)",
     };
-    let size_label = format_bytes(file.size);
+    let target_label = format_target_summary(target);
     let ttl_label = format_duration(ttl);
 
     if no_qr {
@@ -75,22 +149,27 @@ pub fn print_share_ready(
         let mut stderr = io::stderr().lock();
         let _ = writeln!(
             stderr,
-            "파일: {} ({size_label}) | 모드: {mode_label} | 횟수: {max_downloads}회 | 만료: {ttl_label}",
-            file.file_name
+            "대상: {target_label} | 모드: {mode_label} | 횟수: {max_downloads}회 | 만료: {ttl_label}"
         );
+        if let Some(code) = pin {
+            let _ = writeln!(stderr, "PIN: {code}");
+        }
         let _ = writeln!(stderr, "수신 완료까지 터미널과 PC를 켜 두세요. (종료: Ctrl+C)");
         return Ok(());
     }
 
     let qr_text = qr::render_terminal_qr(url)?;
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{qr_text}")
+    let mut res = writeln!(stdout, "{qr_text}")
         .and_then(|_| writeln!(stdout))
         .and_then(|_| writeln!(stdout, "URL:  {url}"))
-        .and_then(|_| writeln!(stdout, "파일: {} ({size_label})", file.file_name))
+        .and_then(|_| writeln!(stdout, "대상: {target_label}"))
         .and_then(|_| writeln!(stdout, "모드: {mode_label}"))
-        .and_then(|_| writeln!(stdout, "제한: 최대 {max_downloads}회 다운로드 / {ttl_label} 후 만료"))
-        .and_then(|_| writeln!(stdout, "수신 완료까지 터미널과 PC를 켜 두세요. (종료: Ctrl+C)"))
+        .and_then(|_| writeln!(stdout, "제한: 최대 {max_downloads}회 다운로드 / {ttl_label} 후 만료"));
+    if let Some(code) = pin {
+        res = res.and_then(|_| writeln!(stdout, "PIN:  {code}"));
+    }
+    res.and_then(|_| writeln!(stdout, "수신 완료까지 터미널과 PC를 켜 두세요. (종료: Ctrl+C)"))
         .and_then(|_| stdout.flush())
         .map_err(|err| format!("stdout 출력에 실패했습니다: {err}"))?;
     Ok(())
@@ -132,5 +211,16 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(90)), "1m30s");
         assert_eq!(format_duration(Duration::from_secs(300)), "5m");
         assert_eq!(format_duration(Duration::from_secs(3600)), "1h");
+    }
+
+    #[test]
+    fn hidden_progress_does_not_panic() {
+        let mut p = TransferProgress::new(Some(100), true);
+        p.inc(50);
+        p.finish();
+
+        let mut s = TransferProgress::new(None, true);
+        s.inc(25);
+        s.finish();
     }
 }

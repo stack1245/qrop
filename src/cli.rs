@@ -14,10 +14,10 @@ pub enum ShareMode {
 #[command(
     name = "qrop",
     version,
-    about = "별도 서버 없이 임시 링크와 QR 코드로 파일을 공유하는 CLI"
+    about = "별도 서버 없이 임시 링크와 QR 코드로 파일·폴더를 공유하는 CLI"
 )]
 pub struct Cli {
-    /// 공유할 단일 파일 경로 (Phase 1은 단일 파일만 지원)
+    /// 공유할 파일 또는 폴더 경로 (폴더는 실시간 zip 스트리밍)
     pub path: PathBuf,
 
     /// Cloudflare Quick Tunnel로 외부 HTTPS URL 생성 (기본값, --private와 상호 배타)
@@ -48,6 +48,10 @@ pub struct Cli {
     #[arg(long, default_value_t = 0)]
     pub port: u16,
 
+    /// 접속 시 PIN 인증 활성화 (값 생략 시 6자리 숫자 자동 생성, 직접 지정 시 4~8자)
+    #[arg(long, value_name = "CODE", value_parser = parse_pin_code)]
+    pub pin: Option<Option<String>>,
+
     /// QR 코드 출력을 생략하고 stdout에 URL 한 줄만 출력
     #[arg(long)]
     pub no_qr: bool,
@@ -61,6 +65,44 @@ impl Cli {
             ShareMode::Public
         }
     }
+
+    pub fn resolve_pin(&self) -> Result<Option<String>, String> {
+        match &self.pin {
+            None => Ok(None),
+            Some(Some(code)) => Ok(Some(code.clone())),
+            Some(None) => Ok(Some(generate_pin()?)),
+        }
+    }
+}
+
+pub fn generate_pin() -> Result<String, String> {
+    const RANGE: u32 = 1_000_000;
+    const LIMIT: u32 = u32::MAX - (u32::MAX % RANGE);
+    let mut buf = [0u8; 4];
+
+    loop {
+        getrandom::fill(&mut buf).map_err(|err| format!("PIN 난수를 생성하지 못했습니다: {err}"))?;
+        let raw = u32::from_le_bytes(buf);
+        if raw < LIMIT {
+            return Ok(format!("{:06}", raw % RANGE));
+        }
+    }
+}
+
+pub fn parse_pin_code(input: &str) -> Result<String, String> {
+    if input.is_empty() {
+        return Err("PIN 코드가 비어 있습니다. (4~8자 또는 값 생략 시 6자리 자동 생성)".to_string());
+    }
+    if input.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("PIN 코드에는 공백이나 제어 문자를 포함할 수 없습니다.".to_string());
+    }
+    let len = input.chars().count();
+    if !(4..=8).contains(&len) {
+        return Err(format!(
+            "PIN 코드는 4~8자여야 합니다: 현재 {len}자"
+        ));
+    }
+    Ok(input.to_string())
 }
 
 pub fn parse_downloads(input: &str) -> Result<usize, String> {
@@ -148,6 +190,7 @@ mod tests {
         assert_eq!(cli.downloads, 1);
         assert_eq!(cli.ttl, Duration::from_secs(300));
         assert_eq!(cli.port, 0);
+        assert!(cli.pin.is_none());
         assert!(!cli.no_qr);
     }
 
@@ -195,6 +238,25 @@ mod tests {
         let with_iface =
             Cli::try_parse_from(["qrop", "a.txt", "--private", "--interface", "eth0"]).unwrap();
         assert_eq!(with_iface.interface.as_deref(), Some("eth0"));
+    }
+
+    #[test]
+    fn pin_parsing_and_auto_generation() {
+        let auto_cli = Cli::try_parse_from(["qrop", "a.txt", "--pin", "--private"]).unwrap();
+        assert_eq!(auto_cli.pin, Some(None));
+        let generated = auto_cli.resolve_pin().unwrap().unwrap();
+        assert_eq!(generated.len(), 6);
+        assert!(generated.chars().all(|c| c.is_ascii_digit()));
+
+        let explicit_4 = Cli::try_parse_from(["qrop", "a.txt", "--pin", "1234"]).unwrap();
+        assert_eq!(explicit_4.pin, Some(Some("1234".to_string())));
+
+        let explicit_8 = Cli::try_parse_from(["qrop", "a.txt", "--pin=abCD1234"]).unwrap();
+        assert_eq!(explicit_8.pin, Some(Some("abCD1234".to_string())));
+
+        for bad in ["", "123", "123456789", "12 34", "12\n34"] {
+            assert!(parse_pin_code(bad).is_err(), "expected error for pin '{bad}'");
+        }
     }
 
     #[test]

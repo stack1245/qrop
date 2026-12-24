@@ -1,11 +1,13 @@
 use std::io::SeekFrom;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::rejection::FormRejection;
+use axum::extract::{DefaultBodyLimit, Form, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -14,12 +16,19 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use bytes::Bytes;
 use futures_core::Stream;
+use serde::Deserialize;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::watch;
 use tokio_util::io::ReaderStream;
 
-use crate::archive::FileMeta;
+use crate::archive::{self, ShareKind, ShareTarget};
+use crate::ui::TransferProgress;
+
+const PIN_MAX_FAILURES: u32 = 5;
+const PIN_LOCKOUT_DURATION: Duration = Duration::from_secs(10);
+const PIN_BODY_LIMIT_BYTES: usize = 1024;
+const PIN_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownReason {
@@ -29,10 +38,67 @@ pub enum ShutdownReason {
     TunnelExited,
 }
 
+#[derive(Debug, Deserialize)]
+struct PinForm {
+    pin: String,
+}
+
+struct PinGuard {
+    consecutive_failures: u32,
+    locked_until: Option<Instant>,
+    max_failures: u32,
+    lockout_duration: Duration,
+}
+
+impl PinGuard {
+    fn new(max_failures: u32, lockout_duration: Duration) -> Self {
+        Self {
+            consecutive_failures: 0,
+            locked_until: None,
+            max_failures,
+            lockout_duration,
+        }
+    }
+
+    fn check_locked(&mut self, now: Instant) -> Option<u64> {
+        if let Some(until) = self.locked_until {
+            if now < until {
+                let remaining = until.saturating_duration_since(now);
+                let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+                return Some(secs.max(1));
+            }
+            self.locked_until = None;
+            self.consecutive_failures = 0;
+        }
+        None
+    }
+
+    fn record_failure(&mut self, now: Instant) -> Option<u64> {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= self.max_failures {
+            let until = now + self.lockout_duration;
+            self.locked_until = Some(until);
+            let secs = self.lockout_duration.as_secs()
+                + u64::from(self.lockout_duration.subsec_nanos() > 0);
+            Some(secs.max(1))
+        } else {
+            None
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.locked_until = None;
+    }
+}
+
 pub struct AppState {
-    pub file: FileMeta,
+    pub target: ShareTarget,
     pub content_disposition: String,
     pub token: String,
+    pub pin: Option<String>,
+    pin_guard: Mutex<PinGuard>,
+    pub no_qr: bool,
     pub max_downloads: usize,
     completed_downloads: AtomicUsize,
     shutdown_tx: watch::Sender<Option<ShutdownReason>>,
@@ -40,16 +106,44 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(
-        file: FileMeta,
+        target: ShareTarget,
         token: String,
+        pin: Option<String>,
+        no_qr: bool,
         max_downloads: usize,
         shutdown_tx: watch::Sender<Option<ShutdownReason>>,
     ) -> Self {
-        let content_disposition = build_content_disposition(&file.file_name);
+        Self::with_pin_policy(
+            target,
+            token,
+            pin,
+            no_qr,
+            max_downloads,
+            shutdown_tx,
+            PIN_MAX_FAILURES,
+            PIN_LOCKOUT_DURATION,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_pin_policy(
+        target: ShareTarget,
+        token: String,
+        pin: Option<String>,
+        no_qr: bool,
+        max_downloads: usize,
+        shutdown_tx: watch::Sender<Option<ShutdownReason>>,
+        max_failures: u32,
+        lockout_duration: Duration,
+    ) -> Self {
+        let content_disposition = build_content_disposition(&target.download_name);
         Self {
-            file,
+            target,
             content_disposition,
             token,
+            pin,
+            pin_guard: Mutex::new(PinGuard::new(max_failures, lockout_duration)),
+            no_qr,
             max_downloads,
             completed_downloads: AtomicUsize::new(0),
             shutdown_tx,
@@ -90,12 +184,15 @@ pub fn generate_token() -> Result<String, String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff: u8 = (a.len() ^ b.len()) as u8;
     if a.len() != b.len() {
-        return false;
+        diff |= 1;
     }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
         diff |= x ^ y;
     }
     diff == 0
@@ -255,24 +352,49 @@ fn parse_single_range(raw: &str, total_size: u64) -> RangeParseResult {
     }
 }
 
+enum CompletionMode {
+    ExactBytes(u64),
+    UntilEof(Arc<AtomicBool>),
+}
+
 struct CountingStream<S> {
     inner: S,
-    expected_bytes: u64,
+    completion: CompletionMode,
     sent_bytes: u64,
     counts_toward_limit: bool,
     finished: bool,
+    progress: Option<TransferProgress>,
     state: Arc<AppState>,
 }
 
 impl<S> CountingStream<S> {
-    fn new(inner: S, expected_bytes: u64, counts_toward_limit: bool, state: Arc<AppState>) -> Self {
+    fn new(
+        inner: S,
+        completion: CompletionMode,
+        counts_toward_limit: bool,
+        progress: Option<TransferProgress>,
+        state: Arc<AppState>,
+    ) -> Self {
         Self {
             inner,
-            expected_bytes,
+            completion,
             sent_bytes: 0,
             counts_toward_limit,
             finished: false,
+            progress,
             state,
+        }
+    }
+
+    fn complete_once(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            if let Some(p) = self.progress.as_mut() {
+                p.finish();
+            }
+            if self.counts_toward_limit {
+                self.state.record_completed_download();
+            }
         }
     }
 }
@@ -286,25 +408,39 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match Pin::new(&mut self.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
-                self.sent_bytes = self.sent_bytes.saturating_add(chunk.len() as u64);
-                // hyper가 Content-Length 도달 후 EOF poll을 생략할 수 있으므로
-                // 전체 바이트가 전달되는 시점에도 완료를 판정합니다.
-                if !self.finished && self.counts_toward_limit && self.sent_bytes == self.expected_bytes
-                {
-                    self.finished = true;
-                    self.state.record_completed_download();
+                let len = chunk.len() as u64;
+                self.sent_bytes = self.sent_bytes.saturating_add(len);
+                if let Some(p) = self.progress.as_ref() {
+                    p.inc(len);
+                }
+                // 단일 파일은 hyper가 Content-Length 도달 후 EOF poll을 생략할 수 있으므로
+                // 전체 바이트 전달 시점에도 완료를 판정합니다.
+                if let CompletionMode::ExactBytes(expected) = self.completion {
+                    if self.sent_bytes == expected {
+                        self.complete_once();
+                    }
                 }
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(err))) => {
                 self.finished = true;
+                if let Some(p) = self.progress.as_mut() {
+                    p.finish();
+                }
                 Poll::Ready(Some(Err(err)))
             }
             Poll::Ready(None) => {
-                if !self.finished && self.counts_toward_limit && self.sent_bytes == self.expected_bytes
-                {
+                let completed = match &self.completion {
+                    CompletionMode::ExactBytes(expected) => self.sent_bytes == *expected,
+                    CompletionMode::UntilEof(ok_flag) => ok_flag.load(Ordering::Acquire),
+                };
+                if completed {
+                    self.complete_once();
+                } else {
                     self.finished = true;
-                    self.state.record_completed_download();
+                    if let Some(p) = self.progress.as_mut() {
+                        p.finish();
+                    }
                 }
                 Poll::Ready(None)
             }
@@ -315,7 +451,8 @@ where
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/{token}", get(handle_get).head(handle_head))
+        .route("/{token}", get(handle_get).head(handle_head).post(handle_post))
+        .layer(DefaultBodyLimit::max(PIN_BODY_LIMIT_BYTES))
         .fallback(handle_not_found)
         .with_state(state)
 }
@@ -324,20 +461,117 @@ async fn handle_not_found() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
-fn attach_common_headers(headers: &mut HeaderMap, state: &AppState, content_length: u64) {
-    if let Ok(val) = HeaderValue::from_str(&state.file.mime_type) {
+fn attach_download_headers(
+    headers: &mut HeaderMap,
+    state: &AppState,
+    content_length: Option<u64>,
+) {
+    if let Ok(val) = HeaderValue::from_str(&state.target.mime_type) {
         headers.insert(header::CONTENT_TYPE, val);
     }
     if let Ok(val) = HeaderValue::from_str(&state.content_disposition) {
         headers.insert(header::CONTENT_DISPOSITION, val);
     }
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content_length));
-    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(len) = content_length {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+}
+
+fn html_response(status: StatusCode, body: String, retry_after: Option<u64>) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(PIN_CSP),
+    );
+    if let Some(secs) = retry_after {
+        if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+            headers.insert(header::RETRY_AFTER, val);
+        }
+    }
+    (status, headers, body).into_response()
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_pin_page(download_name: &str, error_message: Option<&str>, locked: bool) -> String {
+    let safe_name = escape_html(download_name);
+    let error_html = match error_message {
+        Some(msg) => format!(
+            "<p class=\"error\" role=\"alert\">{}</p>",
+            escape_html(msg)
+        ),
+        None => String::new(),
+    };
+    let form_html = if locked {
+        "<p class=\"hint\">잠시 후 다시 시도해 주세요.</p>".to_string()
+    } else {
+        "<form method=\"post\">\
+           <label for=\"pin\">PIN 코드</label>\
+           <input id=\"pin\" name=\"pin\" type=\"password\" inputmode=\"text\" autocomplete=\"one-time-code\" minlength=\"4\" maxlength=\"8\" autofocus required>\
+           <button type=\"submit\">다운로드</button>\
+         </form>"
+            .to_string()
+    };
+
+    format!(
+        "<!doctype html>\
+         <html lang=\"ko\">\
+         <head>\
+           <meta charset=\"utf-8\">\
+           <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+           <title>qrop - PIN 확인</title>\
+           <style>\
+             *{{box-sizing:border-box}}\
+             body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background:#f4f4f5;color:#18181b;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}}\
+             main{{width:100%;max-width:360px;background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:24px;box-shadow:0 4px 16px rgba(0,0,0,.06)}}\
+             h1{{margin:0 0 8px;font-size:20px}}\
+             .file{{margin:0 0 18px;font-size:14px;color:#52525b;word-break:break-all}}\
+             label{{display:block;margin-bottom:6px;font-size:13px;font-weight:600}}\
+             input{{width:100%;padding:12px;font-size:18px;letter-spacing:.15em;border:1px solid #d4d4d8;border-radius:8px;margin-bottom:14px}}\
+             input:focus{{outline:2px solid #18181b;border-color:#18181b}}\
+             button{{width:100%;padding:12px;font-size:15px;font-weight:600;border:0;border-radius:8px;background:#18181b;color:#fff;cursor:pointer}}\
+             .error{{margin:0 0 14px;padding:10px 12px;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:13px}}\
+             .hint{{margin:0;font-size:14px;color:#52525b}}\
+           </style>\
+         </head>\
+         <body>\
+           <main>\
+             <h1>qrop PIN 확인</h1>\
+             <p class=\"file\">{safe_name}</p>\
+             {error_html}\
+             {form_html}\
+           </main>\
+         </body>\
+         </html>"
+    )
 }
 
 async fn handle_head(
@@ -351,8 +585,22 @@ async fn handle_head(
         return StatusCode::GONE.into_response();
     }
 
+    if state.pin.is_some() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        return (StatusCode::OK, headers, Body::empty()).into_response();
+    }
+
     let mut headers = HeaderMap::new();
-    attach_common_headers(&mut headers, &state, state.file.size);
+    attach_download_headers(&mut headers, &state, state.target.exact_size());
     (StatusCode::OK, headers, Body::empty()).into_response()
 }
 
@@ -379,70 +627,222 @@ async fn handle_get(
             .into_response();
     }
 
-    let file_size = state.file.size;
-    let range_result = req_headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(|raw| parse_single_range(raw, file_size));
+    if state.pin.is_some() {
+        let locked = {
+            let mut guard = state
+                .pin_guard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.check_locked(Instant::now())
+        };
+        if let Some(retry_after) = locked {
+            let msg = format!(
+                "연속 오답으로 일시 차단되었습니다. {retry_after}초 후 다시 시도해 주세요."
+            );
+            return html_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                render_pin_page(&state.target.download_name, Some(&msg), true),
+                Some(retry_after),
+            );
+        }
+        return html_response(
+            StatusCode::OK,
+            render_pin_page(&state.target.download_name, None, false),
+            None,
+        );
+    }
 
-    let mut file = match File::open(&state.file.path).await {
+    stream_target_response(state, &req_headers).await
+}
+
+async fn handle_post(
+    State(state): State<Arc<AppState>>,
+    AxumPath(token): AxumPath<String>,
+    req_headers: HeaderMap,
+    form_result: Result<Form<PinForm>, FormRejection>,
+) -> Response {
+    if !constant_time_eq(token.as_bytes(), state.token.as_bytes()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if state.is_exhausted() {
+        return StatusCode::GONE.into_response();
+    }
+
+    let user_agent = req_headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    if is_preview_bot(user_agent) {
+        return (
+            StatusCode::FORBIDDEN,
+            "링크 미리보기 요청은 다운로드 횟수 보호를 위해 차단됩니다.",
+        )
+            .into_response();
+    }
+
+    let Some(expected_pin) = state.pin.as_deref() else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+
+    let Form(form) = match form_result {
         Ok(f) => f,
-        Err(err) => {
-            eprintln!("파일 열기 실패 '{}': {err}", state.file.path.display());
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "공유 대상 파일을 열 수 없습니다.",
-            )
-                .into_response();
+        Err(_) => {
+            return html_response(
+                StatusCode::BAD_REQUEST,
+                render_pin_page(
+                    &state.target.download_name,
+                    Some("잘못된 요청 형식입니다. PIN 코드를 다시 입력해 주세요."),
+                    false,
+                ),
+                None,
+            );
         }
     };
 
-    match range_result {
-        Some(RangeParseResult::Unsatisfiable) => {
-            let mut headers = HeaderMap::new();
-            if let Ok(val) = HeaderValue::from_str(&format!("bytes */{file_size}")) {
-                headers.insert(header::CONTENT_RANGE, val);
-            }
-            (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response()
+    let now = Instant::now();
+    {
+        let mut guard = state
+            .pin_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(retry_after) = guard.check_locked(now) {
+            let msg = format!(
+                "연속 오답으로 일시 차단되었습니다. {retry_after}초 후 다시 시도해 주세요."
+            );
+            return html_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                render_pin_page(&state.target.download_name, Some(&msg), true),
+                Some(retry_after),
+            );
         }
-        Some(RangeParseResult::Valid { start, end }) => {
-            if let Err(err) = file.seek(SeekFrom::Start(start)).await {
-                eprintln!("파일 탐색 실패 '{}': {err}", state.file.path.display());
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "파일 범위를 읽을 수 없습니다.",
-                )
-                    .into_response();
+
+        if !constant_time_eq(form.pin.trim().as_bytes(), expected_pin.as_bytes()) {
+            if let Some(retry_after) = guard.record_failure(now) {
+                let msg = format!(
+                    "PIN 오답 횟수를 초과했습니다. {retry_after}초 후 다시 시도해 주세요."
+                );
+                return html_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    render_pin_page(&state.target.download_name, Some(&msg), true),
+                    Some(retry_after),
+                );
             }
-
-            let len = end - start + 1;
-            let is_tiny_probe = start == 0 && end <= 1 && file_size > 2;
-            let counts_toward_limit = (end + 1 == file_size) && !is_tiny_probe;
-
-            let reader_stream = ReaderStream::new(file.take(len));
-            let counting_stream =
-                CountingStream::new(reader_stream, len, counts_toward_limit, Arc::clone(&state));
-
-            let mut headers = HeaderMap::new();
-            attach_common_headers(&mut headers, &state, len);
-            if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{file_size}")) {
-                headers.insert(header::CONTENT_RANGE, val);
-            }
-            (
-                StatusCode::PARTIAL_CONTENT,
-                headers,
-                Body::from_stream(counting_stream),
-            )
-                .into_response()
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                render_pin_page(
+                    &state.target.download_name,
+                    Some("PIN이 일치하지 않습니다. 다시 확인해 주세요."),
+                    false,
+                ),
+                None,
+            );
         }
-        None | Some(RangeParseResult::Ignore) => {
-            let reader_stream = ReaderStream::new(file);
-            let counting_stream =
-                CountingStream::new(reader_stream, file_size, true, Arc::clone(&state));
 
+        guard.record_success();
+    }
+
+    stream_target_response(state, &req_headers).await
+}
+
+async fn stream_target_response(state: Arc<AppState>, req_headers: &HeaderMap) -> Response {
+    match state.target.kind {
+        ShareKind::Directory { .. } => {
+            let (zip_stream, finished_ok) = archive::spawn_zip_stream(state.target.path.clone());
+            let progress = TransferProgress::new(None, state.no_qr);
+            let counting_stream = CountingStream::new(
+                zip_stream,
+                CompletionMode::UntilEof(finished_ok),
+                true,
+                Some(progress),
+                Arc::clone(&state),
+            );
             let mut headers = HeaderMap::new();
-            attach_common_headers(&mut headers, &state, file_size);
+            attach_download_headers(&mut headers, &state, None);
             (StatusCode::OK, headers, Body::from_stream(counting_stream)).into_response()
+        }
+        ShareKind::SingleFile { size: file_size } => {
+            let range_result = req_headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(|raw| parse_single_range(raw, file_size));
+
+            let mut file = match File::open(&state.target.path).await {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("파일 열기 실패 '{}': {err}", state.target.path.display());
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "공유 대상 파일을 열 수 없습니다.",
+                    )
+                        .into_response();
+                }
+            };
+
+            match range_result {
+                Some(RangeParseResult::Unsatisfiable) => {
+                    let mut headers = HeaderMap::new();
+                    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{file_size}")) {
+                        headers.insert(header::CONTENT_RANGE, val);
+                    }
+                    (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response()
+                }
+                Some(RangeParseResult::Valid { start, end }) => {
+                    if let Err(err) = file.seek(SeekFrom::Start(start)).await {
+                        eprintln!("파일 탐색 실패 '{}': {err}", state.target.path.display());
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "파일 범위를 읽을 수 없습니다.",
+                        )
+                            .into_response();
+                    }
+
+                    let len = end - start + 1;
+                    let is_tiny_probe = start == 0 && end <= 1 && file_size > 2;
+                    let counts_toward_limit = (end + 1 == file_size) && !is_tiny_probe;
+                    let progress = if counts_toward_limit {
+                        Some(TransferProgress::new(Some(len), state.no_qr))
+                    } else {
+                        None
+                    };
+
+                    let reader_stream = ReaderStream::new(file.take(len));
+                    let counting_stream = CountingStream::new(
+                        reader_stream,
+                        CompletionMode::ExactBytes(len),
+                        counts_toward_limit,
+                        progress,
+                        Arc::clone(&state),
+                    );
+
+                    let mut headers = HeaderMap::new();
+                    attach_download_headers(&mut headers, &state, Some(len));
+                    if let Ok(val) =
+                        HeaderValue::from_str(&format!("bytes {start}-{end}/{file_size}"))
+                    {
+                        headers.insert(header::CONTENT_RANGE, val);
+                    }
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        headers,
+                        Body::from_stream(counting_stream),
+                    )
+                        .into_response()
+                }
+                None | Some(RangeParseResult::Ignore) => {
+                    let progress = TransferProgress::new(Some(file_size), state.no_qr);
+                    let reader_stream = ReaderStream::new(file);
+                    let counting_stream = CountingStream::new(
+                        reader_stream,
+                        CompletionMode::ExactBytes(file_size),
+                        true,
+                        Some(progress),
+                        Arc::clone(&state),
+                    );
+
+                    let mut headers = HeaderMap::new();
+                    attach_download_headers(&mut headers, &state, Some(file_size));
+                    (StatusCode::OK, headers, Body::from_stream(counting_stream)).into_response()
+                }
+            }
         }
     }
 }
@@ -452,7 +852,7 @@ mod tests {
     use super::*;
     use axum::http::{Method, Request};
     use http_body_util::BodyExt;
-    use std::io::Write;
+    use std::io::{Cursor, Read, Write};
     use tower::ServiceExt;
 
     fn setup_app(
@@ -465,17 +865,50 @@ mod tests {
         Arc<AppState>,
         watch::Receiver<Option<ShutdownReason>>,
     ) {
+        setup_app_with_pin(file_name, content, max_downloads, None, PIN_LOCKOUT_DURATION)
+    }
+
+    fn setup_app_with_pin(
+        file_name: &str,
+        content: &[u8],
+        max_downloads: usize,
+        pin: Option<String>,
+        lockout: Duration,
+    ) -> (
+        tempfile::TempDir,
+        Router,
+        Arc<AppState>,
+        watch::Receiver<Option<ShutdownReason>>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(file_name);
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(content).unwrap();
 
-        let meta = crate::archive::inspect_single_file(&path).unwrap();
+        let target = archive::inspect_share_target(&path).unwrap();
         let (tx, rx) = watch::channel(None);
         let token = generate_token().unwrap();
-        let state = Arc::new(AppState::new(meta, token, max_downloads, tx));
+        let state = Arc::new(AppState::with_pin_policy(
+            target,
+            token,
+            pin,
+            true,
+            max_downloads,
+            tx,
+            PIN_MAX_FAILURES,
+            lockout,
+        ));
         let router = build_router(Arc::clone(&state));
         (dir, router, state, rx)
+    }
+
+    #[test]
+    fn constant_time_eq_checks_content_and_length() {
+        assert!(constant_time_eq(b"1234", b"1234"));
+        assert!(!constant_time_eq(b"1234", b"1235"));
+        assert!(!constant_time_eq(b"1234", b"12345"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
     }
 
     #[test]
@@ -631,7 +1064,6 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let mut body = resp.into_body();
-        // 첫 프레임만 읽고 연결 중단을 시뮬레이션합니다.
         let _ = body.frame().await;
         drop(body);
 
@@ -656,7 +1088,6 @@ mod tests {
         assert_eq!(state.completed_count(), 1);
         assert_eq!(*rx.borrow(), Some(ShutdownReason::DownloadsComplete));
 
-        // 허용 횟수 소진 후 요청은 410 Gone
         let req2 = Request::builder()
             .uri(format!("/{}", state.token))
             .body(Body::empty())
@@ -680,6 +1111,151 @@ mod tests {
             assert_eq!(state.completed_count(), expected);
         }
 
+        assert_eq!(*rx.borrow(), Some(ShutdownReason::DownloadsComplete));
+    }
+
+    #[tokio::test]
+    async fn pin_flow_enforces_auth_and_rate_limit_lockout() {
+        let payload = b"secret-pin-content";
+        let (_dir, app, state, rx) = setup_app_with_pin(
+            "보안.txt",
+            payload,
+            1,
+            Some("1234".to_string()),
+            Duration::from_millis(200),
+        );
+
+        // GET은 PIN 폼만 반환하며 다운로드 횟수를 차감하지 않습니다.
+        let get_req = Request::builder()
+            .uri(format!("/{}", state.token))
+            .body(Body::empty())
+            .unwrap();
+        let get_resp = app.clone().oneshot(get_req).await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            get_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("<form method=\"post\">"));
+        assert!(html.contains("보안.txt"));
+        assert_eq!(state.completed_count(), 0);
+
+        // HEAD도 차감되지 않습니다.
+        let head_req = Request::builder()
+            .method(Method::HEAD)
+            .uri(format!("/{}", state.token))
+            .body(Body::empty())
+            .unwrap();
+        let head_resp = app.clone().oneshot(head_req).await.unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(state.completed_count(), 0);
+
+        // 미리보기 봇은 403 차단됩니다.
+        let bot_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/{}", state.token))
+            .header(header::USER_AGENT, "kakaotalk-scrap/1.0")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("pin=1234"))
+            .unwrap();
+        let bot_resp = app.clone().oneshot(bot_req).await.unwrap();
+        assert_eq!(bot_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.completed_count(), 0);
+
+        // 연속 오답 1~4회: 401
+        for _ in 0..4 {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/{}", state.token))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("pin=0000"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(state.completed_count(), 0);
+        }
+
+        // 5회째 연속 오답: 429 + Retry-After
+        let req5 = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/{}", state.token))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("pin=9999"))
+            .unwrap();
+        let resp5 = app.clone().oneshot(req5).await.unwrap();
+        assert_eq!(resp5.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp5.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(state.completed_count(), 0);
+
+        // 차단 중에는 정답 PIN도 429
+        let locked_ok_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/{}", state.token))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("pin=1234"))
+            .unwrap();
+        let locked_ok_resp = app.clone().oneshot(locked_ok_req).await.unwrap();
+        assert_eq!(locked_ok_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(state.completed_count(), 0);
+
+        // 쿨다운 경과 후 정답 PIN → 200 및 파일 다운로드 + 종료 신호
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let ok_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/{}", state.token))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("pin=1234"))
+            .unwrap();
+        let ok_resp = app.oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], payload);
+        assert_eq!(state.completed_count(), 1);
+        assert_eq!(*rx.borrow(), Some(ShutdownReason::DownloadsComplete));
+    }
+
+    #[tokio::test]
+    async fn directory_zip_stream_completes_on_eof_and_triggers_shutdown() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        let share_dir = root_tmp.path().join("한글폴더");
+        std::fs::create_dir_all(share_dir.join("sub")).unwrap();
+        std::fs::write(share_dir.join("sub/노트.txt"), "hello zip".as_bytes()).unwrap();
+
+        let target = archive::inspect_share_target(&share_dir).unwrap();
+        let (tx, rx) = watch::channel(None);
+        let token = generate_token().unwrap();
+        let state = Arc::new(AppState::new(target, token.clone(), None, true, 1, tx));
+        let app = build_router(Arc::clone(&state));
+
+        let req = Request::builder()
+            .uri(format!("/{token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/zip");
+        assert!(resp.headers().get(header::CONTENT_LENGTH).is_none());
+        assert!(resp.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("filename*=UTF-8''%ED%95%9C%EA%B8%80%ED%8F%B4%EB%8D%94.zip"));
+
+        let zip_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let mut zip = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let mut text = String::new();
+        zip.by_name("sub/노트.txt")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "hello zip");
+
+        assert_eq!(state.completed_count(), 1);
         assert_eq!(*rx.borrow(), Some(ShutdownReason::DownloadsComplete));
     }
 }

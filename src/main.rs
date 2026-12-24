@@ -42,7 +42,8 @@ async fn run() -> Result<(), String> {
         return Err(TunnelError::NotInstalled.to_string());
     }
 
-    let file_meta = archive::inspect_single_file(&cli.path)?;
+    let target = archive::inspect_share_target(&cli.path)?;
+    let pin = cli.resolve_pin()?;
     let token = server::generate_token()?;
 
     let (bind_addr, display_ip) = match mode {
@@ -65,8 +66,10 @@ async fn run() -> Result<(), String> {
     let (shutdown_tx, mut shutdown_rx) = watch::channel::<Option<ShutdownReason>>(None);
     let (http_shutdown_tx, mut http_shutdown_rx) = watch::channel::<bool>(false);
     let state = Arc::new(AppState::new(
-        file_meta.clone(),
+        target.clone(),
         token.clone(),
+        pin.clone(),
+        cli.no_qr,
         cli.downloads,
         shutdown_tx.clone(),
     ));
@@ -119,10 +122,11 @@ async fn run() -> Result<(), String> {
 
     if let Err(err) = ui::print_share_ready(
         &share_url,
-        &file_meta,
+        &target,
         mode,
         cli.downloads,
         cli.ttl,
+        pin.as_deref(),
         cli.no_qr,
     ) {
         let _ = shutdown_tx.send(Some(ShutdownReason::Interrupted));
